@@ -17,9 +17,11 @@ RUN --mount=type=bind,target=/src/dshackle-archive \
     CARGO_TARGET_DIR=/build/target cargo build --release --locked && \
     cp /build/target/release/dshackle-archive /opt/dshackle-archive
 
-FROM debian:bookworm-slim
-
-RUN apt-get update && apt install -y openssl ca-certificates
+# It has glibc, OpenSSL and the CA certificates, but no shell or package manager. It must be the same Debian release as
+# the builder, since the binary is linked to its glibc and OpenSSL.
+# Don't replace it with a musl-based image (ex., Alpine): on amd64 the musl memset is slow, and zstd calls it for each
+# Avro block to clear megabytes of its tables, so Compact takes much more CPU.
+FROM gcr.io/distroless/cc-debian12
 
 COPY --from=builder /opt/dshackle-archive /opt/
 
