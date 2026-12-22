@@ -12,13 +12,25 @@
 
 pub mod schema;
 
+use std::io::Write;
+
 use anyhow::{anyhow, Result};
 use apache_avro::types::{Record, Value};
+use apache_avro::Writer;
 
 use crate::archiver::datakind::DataKind;
+use crate::global;
 use crate::record::{ArchiveRow, Field};
 
 pub use schema::{BLOCK_SCHEMA, TX_SCHEMA, TX_TRACE_SCHEMA};
+
+/// Uncompressed size at which the Avro writer closes a block.
+///
+/// Avro compresses each block on its own, with a new Zstd context. With the library default of 16KB the compressor
+/// has almost no history to find the repeats in, while its context still takes the memory for a multi-megabyte window.
+///
+/// It's a threshold and not a cap: a record is never split, so a large trace still makes a block of its own size.
+const BLOCK_SIZE: usize = 1024 * 1024;
 
 /// Returns the Avro schema for the given [`DataKind`].
 pub fn schema_for(kind: DataKind) -> &'static apache_avro::Schema {
@@ -27,6 +39,19 @@ pub fn schema_for(kind: DataKind) -> &'static apache_avro::Schema {
         DataKind::Transactions => &*TX_SCHEMA,
         DataKind::TransactionTraces => &*TX_TRACE_SCHEMA,
     }
+}
+
+/// Create a writer of an archive file for the given [`DataKind`], with the compression selected for the run.
+///
+/// The writer keeps up to [`BLOCK_SIZE`] of records in memory, so it must be flushed before the file is closed.
+pub fn new_writer<W: Write>(kind: DataKind, output: W) -> Result<Writer<'static, W>> {
+    let writer = Writer::builder()
+        .schema(schema_for(kind))
+        .writer(output)
+        .codec(global::get_avro_codec())
+        .block_size(BLOCK_SIZE)
+        .build()?;
+    Ok(writer)
 }
 
 /// Encode an [`ArchiveRow`] into an Avro [`Record`] ready to be appended to an Avro writer.
