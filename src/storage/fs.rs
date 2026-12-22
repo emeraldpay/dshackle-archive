@@ -22,7 +22,6 @@ use crate::storage::{
 };
 use anyhow::{anyhow, Context, Result};
 use tokio::sync::mpsc::{Receiver, Sender};
-use crate::global;
 
 pub struct FsStorage {
     parent_dir: PathBuf,
@@ -180,7 +179,7 @@ impl FsFileWriter<'_> {
         tracing::debug!("Create file: {:?}", path);
         let _ = fs::create_dir_all(path.parent().unwrap())?;
         let file = File::create(path.clone())?;
-        let writer = Writer::with_codec(avro::schema_for(kind), file, global::get_avro_codec())?;
+        let writer = avro::new_writer(kind, file)?;
         let writer = Mutex::new(writer);
         Ok(Self { path, writer: Some(writer), kind, range })
     }
@@ -238,9 +237,13 @@ impl TargetFileWriter for FsFileWriter<'_> {
     }
 
     async fn close(mut self: Self) -> Result<()> {
-        if let Some(writer) = self.writer.take() {
+        // the writer stays in place until the flush succeeds, otherwise the drop would keep the incomplete file as a committed one
+        if let Some(writer) = &self.writer {
             let mut writer = writer.lock().unwrap();
-            let _ = writer.flush().map_err(|e| anyhow!("IO Error: {}. File: {:?}", e, self.path))?;
+            // most of the data of a small file is written only here, as it doesn't fill even one Avro block
+            let bytes = writer.flush().map_err(|e| anyhow!("IO Error: {}. File: {:?}", e, self.path))?;
+            crate::progress::on_bytes(crate::metrics::Direction::Write, bytes);
+            crate::metrics::add_bytes(&self.kind, crate::metrics::Direction::Write, bytes);
         }
         self.writer = None;
         Ok(())
@@ -259,11 +262,8 @@ impl Drop for FsFileWriter<'_> {
         if self.writer.is_none() {
             return;
         }
-        let writer = self.writer.take().unwrap();
-        self.writer = None;
-        let mut writer = writer.lock().unwrap();
-        writer.flush().unwrap();
-        drop(writer);
+        // No explicit flush, since the file is removed anyway, and it may be dropped exactly because the flush has failed
+        drop(self.writer.take());
         let removed = fs::remove_file(&self.path);
         if let Err(err) = removed {
             tracing::error!("Failed to remove file that was not committed: {:?}", err);

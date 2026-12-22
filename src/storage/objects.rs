@@ -27,7 +27,6 @@ use crate::archiver::datakind::{DataKind, DataOptions};
 use crate::archiver::filenames::{Filenames, Level, LevelDouble, LevelSingle};
 use crate::archiver::range::Range;
 use crate::formats::avro;
-use crate::global;
 use crate::notify::Location;
 use crate::record::ArchiveRow;
 use crate::storage::{
@@ -291,7 +290,10 @@ impl TargetFileWriter for NewObjectsFile<'_> {
         // that Avro uses where there are multiple records.
         {
             let mut writer = self.writer.lock().await;
-            let _ = writer.flush().map_err(|e| anyhow!("IO Error: {:?}", e))?;
+            // most of the data of a small file is written only here, as it doesn't fill even one Avro block
+            let size = writer.flush().map_err(|e| anyhow!("IO Error: {:?}", e))?;
+            crate::progress::on_bytes(crate::metrics::Direction::Write, size);
+            crate::metrics::add_bytes(&self.kind, crate::metrics::Direction::Write, size);
             let _ = self.pipe.channel.send(WriteOp::Close);
         }
 
@@ -339,7 +341,7 @@ impl NewObjectsFile<'_> {
         let buf = BufWriter::new(storage, path.clone());
         let (closed_tx, closed_rx) = oneshot::channel();
         let pipe = Self::pipe_start(buf, closed_tx);
-        let writer = Writer::with_codec(avro::schema_for(kind), pipe.clone(), global::get_avro_codec()).expect("Writer with codec");
+        let writer = avro::new_writer(kind, pipe.clone()).expect("Writer with codec");
         Self {
             pipe,
             writer: Mutex::new(writer),
