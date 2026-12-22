@@ -16,6 +16,7 @@ use alloy::{
 use alloy::network::TransactionResponse;
 use crate::blockchain::{parse_json_response, BlockDetails, BlockHeaderInfo, BlockReference, BlockchainData, BlockchainTypes, EthereumType, JsonString};
 use anyhow::{Result, anyhow};
+use crate::blockchain::receipt::ReceiptLocation;
 use crate::blockchain::retry::retry_fetch;
 use crate::archiver::datakind::{DataKind, TraceOptions};
 use crate::blockchain::next_block::{NextBlock, NextFinalizedBlock};
@@ -42,7 +43,7 @@ const RETRY_MAX_DELAY_TRACE_SECS: u64 = 5;
 /// the load balancer routed the call to a node that is not caught up — a
 /// transient state, retried like any other failure. `describe` names the
 /// missing entity for the give-up error.
-async fn retry_not_null<F, Fut>(
+pub(super) async fn retry_not_null<F, Fut>(
     strategy: Box<dyn Iterator<Item = Duration> + Send>,
     data: FetchedData,
     blockchain: &str,
@@ -191,13 +192,11 @@ impl EthereumData {
         hex::decode(data_as_hex).map_err(|_| anyhow!("Invalid hex"))
     }
 
-    async fn get_tx_receipt_expected(&self, hash: &TxHash) -> Result<Vec<u8>> {
-        retry_not_null(
+    async fn get_tx_receipt_expected(&self, location: &ReceiptLocation) -> Result<Vec<u8>> {
+        location.fetch_expected(
             crate::global::retry_strategy(RETRY_MAX_DELAY_FAST_SECS),
-            FetchedData::Receipt,
             &self.blockchain_id,
-            || format!("Receipt of transaction 0x{:x}", hash),
-            || self.get_tx_receipt(hash),
+            || self.get_tx_receipt(&location.transaction_hash),
         ).await
     }
 
@@ -376,12 +375,13 @@ impl BlockchainData<EthereumType> for EthereumData {
         let tx_hash = block.transactions.as_transactions().map(|txes| txes[index])
             .ok_or_else(|| anyhow!("Transaction not found"))?;
 
+        let receipt_location = ReceiptLocation { transaction_hash: tx_hash, block_hash };
 
         // Fetch all transaction data in parallel
         let (tx_json_bytes, tx_raw, tx_receipt) = tokio::join!(
             self.get_tx_at(&block_hash, index),
             self.get_tx_raw_expected(&tx_hash),
-            self.get_tx_receipt_expected(&tx_hash),
+            self.get_tx_receipt_expected(&receipt_location),
         );
 
         let tx_json_bytes = tx_json_bytes?;
